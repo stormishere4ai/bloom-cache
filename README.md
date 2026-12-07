@@ -1,8 +1,5 @@
 # bloom-cache
-Location-first cache. Bloom filter holds locations in RAM, data stays on disk until called, load-use-evict, refresh location. Built to replace OS hoard-and-predict caching.
-# bloom-cache
-
-A Rust crate implementing a **Bloom filter-based file cache** for on-demand RAM loading.
+Location-first cache. Bloom filter holds locations in RAM, data stays on disk until called, load-use-evict, refresh location. Built to replace OS hoard-and-predict caching.A Rust crate implementing a **Bloom filter-based file cache** for on-demand RAM loading.
 
 ## Overview
 
