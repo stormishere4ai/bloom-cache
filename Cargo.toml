@@ -1,0 +1,11 @@
+[package]
+name = "bloom-cache"
+version = "0.1.0"
+edition = "2021"
+description = "Bloom filter based file location cache for on-demand RAM loading"
+
+[dependencies]
+bloom = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
