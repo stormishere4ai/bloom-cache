@@ -1,15 +1,79 @@
 # bloom-cache
-Location-first cache. Bloom filter holds locations in RAM, data stays on disk until called, load-use-evict, refresh location. Built to replace OS hoard-and-predict caching.A Rust crate implementing a **Bloom filter-based file cache** for on-demand RAM loading.
 
-## Overview
+Location-first cache. Bloom filter holds locations in RAM, data stays on disk until called, load-use-evict, refresh location. Built to replace OS hoard-and-predict caching.
 
-`bloom-cache` conserves RAM by storing only **file locations** in a probabilistic Bloom filter, while keeping the actual file data in a `HashMap` only when actively needed.
+## What this is
 
-### Key Features
-- **Bloom Filter Tracking**: Efficiently tracks file locations with minimal memory overhead.
-- **On-Demand Loading**: Files are loaded from disk to RAM only when requested.
-- **Load-Use-Evict**: Automatic RAM cleanup after computation using `get_and_use`.
-- **RAM Conservation**: Files are evicted from RAM when done, keeping only locations in the Bloom filter.
+Linux caching does the opposite of the Unix philosophy.
+
+Unix said: do one thing, do it well.
+
+Linux caching tries to do everything at once: hoard data in RAM "just in case," predict what you'll need next, prefetch 10 things to get 1, compress, swap, scan LRU lists, wake up daemons to manage the mess. All of it taxing CPU and RAM all the time, for a prediction that is usually wrong.
+
+`bloom-cache` does one thing, and does it well: **memory management.**
+
+- Locations stay in RAM / refreshed in RAM
+- Data is loaded once when needed, checked, used, then evicted
+- Location is refreshed to sit in RAM
+- RAM is treated like HDD scratch — not storage
+- CPU is idle until called
+
+No hoarding. No predicting. No guessing.
+
+## How it works
+
+1. **Know where it is:** Bloom filter holds only file locations, not file data.
+2. **Brief hit:** Hash the location, check Bloom — "okay, I know where it is and what to do when I receive it."
+3. **Load-use-evict:** Expand that location into RAM scratch, compute, close, evict, refresh location.
+4. **CPU is done til called:** No background cache manager, no LRU scanning, no eviction daemon. Idle.
+
+Locations can live on a dedicated partition — for example, the partition that used to be swap — and be loaded into RAM in their current state. That partition stores locations, not actual RAM swap.
+
+## Why it's faster
+
+It's not faster because hashes are magic. It's faster because it removes work.
+
+Linux pays CPU all the time to babysit data you're not using. Bloom-cache pays one brief lookup, then stops.
+
+- **CPU back:** No LRU scanning, no readahead guessing, no swap churn.
+- **RAM back:** RAM stays empty except kernel + locations + the one block you're working on. When you need RAM, it's there.
+- **Disk back:** Every disk read is a real read — "I called this location" — not a guess read that gets thrown away.
+- **No swap death:** RAM never fills with hoard, so it never thrashes into swap to make room.
+
+With 1 or 2 items, it's slightly slower — brief hash / lookup overhead. With more stored, it gains performance. It was designed for a much larger environment: weights + Bayesian relevant context, 700-800 files in RAM as locations to call, compute, manage, evict when done, refresh location. At that scale it becomes a speed demon.
+
+## What happens when it evicts wrong
+
+In bloom-cache, "evicted" doesn't mean "lost." It just means data out, location still in RAM.
+
+Reload is instant:
+1. Hash location
+2. Check Bloom — yep, know where it is
+3. Go straight to that offset on disk
+4. Load that one block, compute
+
+In Linux, eviction means rebuilding the whole map: page fault, walk page tables, check page cache, check swap, find a free page, evict something else first, update LRU, update page tables, flush TLB, readahead guess — 25 things to get back the one block it threw away.
+
+## Security: less in RAM / CPU = smaller attack surface
+
+In theory, and in practice, this lowers attack surface a lot. HDD is more secure than RAM / CPU in this setup because less is kept in RAM and CPU.
+
+- **In RAM, always:** kernel + locations. Not data.
+- **In RAM, briefly:** one block, while it's being computed. Then evicted.
+- **On disk, the rest of the time:** actual data at rest, not in CPU caches, not being speculated on.
+
+If someone dumps RAM, they get locations, not data. They would still need to navigate to the drive / partition to grab it.
+
+And the pieces mean nothing because nothing is ever loaded monolithically. Linux loads whole files, whole models, whole conversations into RAM — dump it and you get the whole thing. Bloom-cache never assembles the whole thing in RAM. It loads one piece, computes, evicts. One fragment alone, with no order and no context, is useless.
+
+That's defense in depth built into the cache itself:
+1. Almost nothing lives in RAM
+2. Locations live on a separate partition
+3. Nothing is ever loaded monolithically
+
+## Status
+
+Untested in a real-world environment. It works in small tests, but bugs will remain hidden until it's put in a real-world environment at scale — false positives, interrupted reads, moved files, concurrent calls, partial reads, refresh races. That's normal. Those are implementation bugs to find by running it, not design flaws.
 
 ## Installation
 
@@ -17,94 +81,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-bloom-cache = { git = "[https://github.com/your-username/bloom-cache](https://github.com/stormishere4ai/bloom-cache/)" }
+bloom-cache = { git = "https://github.com/stormishere4ai/bloom-cache" }
+
 # Or if local:
 # bloom-cache = { path = "../bloom-cache" }
-```
-
-## Usage
-
-### 1. Initialize the Cache
-```rust
-use bloom_cache::BloomCache;
-
-// expected_items: Number of unique file locations you expect to track.
-// false_positive_rate: Desired false positive rate (e.g., 0.01 for 1%).
-let mut cache = BloomCache::new(1000, 0.01);
-```
-
-### 2. Register File Locations
-Before a file can be loaded, its location must be registered in the Bloom filter.
-```rust
-// Simulating a directory scan or manifest
-cache.bloom.add("/path/to/file1.txt");
-cache.bloom.add("/path/to/file2.bin");
-```
-
-### 3. On-Demand Loading (`get`)
-```rust
-if let Some(data) = cache.get("/path/to/file1.txt") {
-    // File is now in RAM. Use `data` (Vec<u8>).
-    println!("Loaded {} bytes", data.len());
-} else {
-    // File is not in the Bloom filter or cannot be loaded.
-}
-```
-
-### 4. Load-Use-Evict Flow (`get_and_use`)
-This method implements the **load-use-evict** pattern you requested. It automatically evicts the file from RAM when the computation is done.
-
-```rust
-let result = cache.get_and_use("/path/to/file1.txt", |data| {
-    // 1. File is loaded to RAM.
-    // 2. `data` is passed to this closure for CPU computation.
-    // 3. When this closure returns, the file is **automatically evicted** from RAM.
-    
-    // Example: Compute checksum
-    let checksum = data.iter().sum::<u8>();
-    checksum
-}).unwrap();
-
-println!("Checksum: {}", result);
-```
-
-### 5. Manual Eviction
-```rust
-// Remove from RAM, but keep location in Bloom filter
-cache.evict("/path/to/file1.txt");
-```
-
-## Troubleshooting
-
-### 1. Tests Falsely Passed
-If `cargo test` passes but the cache behaves unexpectedly:
-
-- **Bloom Filter False Positives**:
-  - The Bloom filter is **probabilistic**. It may return `true` for a location that was never added.
-  - **Fix**: Always check if the file actually exists on disk before processing.
-  - **Tuning**: Increase `expected_items` or decrease `false_positive_rate` in `BloomCache::new()` to reduce false positives.
-
-- **Path Issues**:
-  - Ensure file paths are absolute or correctly relative to the working directory.
-  - **Fix**: Use `std::fs::canonicalize()` to resolve paths before adding to the cache.
-
-- **Permission Errors**:
-  - If `get()` returns `None` unexpectedly, check file permissions.
-  - **Fix**: Ensure the process has read access to the file.
-
-### 2. Memory Leaks
-- If RAM usage grows unexpectedly, ensure you are calling `evict()` or using `get_and_use()`.
-- The `HashMap` only shrinks when `evict()` is called. `clear()` removes all entries.
-
-### 3. Bloom Filter Sizing
-- If `expected_items` is too low, the Bloom filter will saturate, leading to a high false positive rate.
-- **Rule of Thumb**: Set `expected_items` to 1.5x your expected unique file count.
-
-## Example Project
-
-See the `tests/` directory in the source code for a complete working example.
-
-```bash
-cd bloom-cache
-cargo test
-```
