@@ -20,7 +20,7 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-bloom-cache = { git = "https://github.com/your-username/bloom-cache" }
+bloom-cache = { git = "[https://github.com/your-username/bloom-cache](https://github.com/stormishere4ai/bloom-cache/)" }
 # Or if local:
 # bloom-cache = { path = "../bloom-cache" }
 ```
